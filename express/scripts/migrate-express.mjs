@@ -9,7 +9,7 @@
 //   express.Router()                            → createRouter()
 //   express.json(...)                           → json(...)
 //   express.urlencoded(...)                     → urlencoded(...)
-//   express.static(dir)                         → builtInMiddleware.staticFiles({ root: dir })
+//   express.static(dir)                         → middleware.staticFiles({ root: dir })
 //   type Request / Response                     → HttpRequest / HttpResponse (aliased)
 //
 // The import statement is rebuilt to bind exactly the names the rewritten file
@@ -246,7 +246,7 @@ function rewriteSource(source, relPath) {
   for (const b of defaultBindings) {
     const esc = b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-    // <binding>.static(dir[, opts]) → builtInMiddleware.staticFiles({ root: dir })
+    // <binding>.static(dir[, opts]) → middleware.staticFiles({ root: dir })
     const staticRe = new RegExp(`\\b${esc}\\s*\\.\\s*static\\s*\\(`, 'g');
     let m;
     while ((m = staticRe.exec(out))) {
@@ -254,7 +254,7 @@ function rewriteSource(source, relPath) {
       const { args: callArgs, end } = readCallArgs(out, openParen);
       if (end === -1) break;
       const root = callArgs[0] ?? "'.'";
-      const replacement = `builtInMiddleware.staticFiles({ root: ${root} })`;
+      const replacement = `middleware.staticFiles({ root: ${root} })`;
       if (callArgs.length > 1) {
         localWarn(
           m.index,
@@ -264,7 +264,7 @@ function rewriteSource(source, relPath) {
       }
       out = out.slice(0, m.index) + replacement + out.slice(end + 1);
       staticRe.lastIndex = m.index + replacement.length;
-      needed.add('builtInMiddleware');
+      needed.add('middleware');
       bump('staticFiles');
     }
 
@@ -315,11 +315,11 @@ function rewriteSource(source, relPath) {
     } else if (PASSTHROUGH_NAMED.has(orig)) {
       needed.add(spec);
     } else if (orig === 'static') {
-      needed.add('builtInMiddleware');
+      needed.add('middleware');
       localWarn(
         source.indexOf(spec),
         `\`static\` imported as a named export has no MoroJS equivalent. ` +
-          `Use builtInMiddleware.staticFiles({ root }) instead.`
+          `Use middleware.staticFiles({ root }) instead.`
       );
     } else if (orig !== 'NextFunction') {
       // NextFunction gets a more specific message from reportUnsupported().
@@ -405,6 +405,27 @@ function rewriteSource(source, relPath) {
     return `${prefix}'${MORO_PKG}'`;
   });
 
+  // `middleware` is a common local name in Express projects. If the file already
+  // binds it, the injected import would shadow or clash — flag it rather than
+  // emitting code that silently resolves to the wrong thing.
+  if (needed.has('middleware')) {
+    const bindsMiddleware = new RegExp(
+      String.raw`(?:\b(?:const|let|var|function|class)\s+middleware\b` +
+        String.raw`|\bimport\s+middleware\b` +
+        String.raw`|\bimport\s*\{[^}]*\bmiddleware\b[^}]*\}\s*from\s*['"](?!${MORO_PKG})` +
+        String.raw`|\b(?:const|let|var)\s*\{[^}]*\bmiddleware\b[^}]*\}\s*=\s*require\(\s*['"](?!${MORO_PKG}))`
+    ).test(source);
+    if (bindsMiddleware) {
+      fileWarnings.push({
+        line: 1,
+        message:
+          `This file already binds a local \`middleware\`, and the rewrite needs to import ` +
+          `\`middleware\` from ${MORO_PKG}. Rename one of them, or import as ` +
+          `\`{ middleware as moroMiddleware }\` and update the staticFiles call.`,
+      });
+    }
+  }
+
   // Needed a name but never found an import to rebuild — surface it loudly.
   if (valueList && !importReplaced) {
     fileWarnings.push({
@@ -455,12 +476,12 @@ function reportUnsupported(out, fileWarnings) {
     const rest = out.slice(m.index + m[0].length, m.index + m[0].length + 60);
     const identMatch = /^(\w+)\s*\)/.exec(rest);
     if (identMatch && knownRouters.has(identMatch[1])) continue; // known router — supported
-    if (/^builtInMiddleware\s*\.\s*staticFiles/.test(rest)) {
+    if (/^middleware\s*\.\s*staticFiles/.test(rest)) {
       push(
         m.index,
         `app.use(${m[1]}, staticFiles(...)) is a SILENT NO-OP in MoroJS — a path prefix is only ` +
           `honoured for createRouter() instances, and staticFiles has no prefix option. ` +
-          `Serve from the URL root instead: app.use(builtInMiddleware.staticFiles({ root: ... })).`
+          `Serve from the URL root instead: app.use(middleware.staticFiles({ root: ... })).`
       );
     } else if (/^(function\b|async\b|\(|json\s*\(|urlencoded\s*\()/.test(rest)) {
       push(
@@ -498,7 +519,7 @@ function reportUnsupported(out, fileWarnings) {
     ],
     [
       /\bres\s*\.\s*render\s*\(/g,
-      'res.render() only exists once builtInMiddleware.template({ ... }) is installed, and MoroJS ' +
+      'res.render() only exists once middleware.template({ ... }) is installed, and MoroJS ' +
         'ships its own minimal template syntax — it does not run Pug/EJS/Handlebars.',
     ],
   ];

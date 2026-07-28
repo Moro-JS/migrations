@@ -5,7 +5,7 @@
 // Assertions are pinned to the real @morojs/moro 1.8.3 API surface:
 //   - createApp() is async and MUST be awaited
 //   - @morojs/moro has NO default export, so the default binding must be dropped
-//   - staticFiles is NOT a root export; only builtInMiddleware.staticFiles exists
+//   - staticFiles is NOT a root export; only middleware.staticFiles exists
 //   - staticFiles takes { root }, not a bare path string
 
 import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
@@ -54,7 +54,7 @@ app.use('/api', router);
     expect(out).toContain('json()');
     expect(out).toContain('urlencoded({ extended: true })');
     // staticFiles is not root-exported and takes { root }, not a path string.
-    expect(out).toContain("builtInMiddleware.staticFiles({ root: './public' })");
+    expect(out).toContain("middleware.staticFiles({ root: './public' })");
     expect(out).toContain('createRouter()');
     expect(out).not.toContain('express.');
     expect(out).not.toContain("require('express')");
@@ -166,7 +166,7 @@ app.use(express.static('./public', { maxAge: 86400000 }));
     expect(stdout).toContain('MILLISECONDS');
     // The root still gets rewritten; only the options need hand-porting.
     const out = readFileSync(join(dir, 'app.js'), 'utf8');
-    expect(out).toContain("builtInMiddleware.staticFiles({ root: './public' })");
+    expect(out).toContain("middleware.staticFiles({ root: './public' })");
   });
 
   it('warns about express APIs with no MoroJS equivalent', () => {
@@ -192,7 +192,30 @@ app.use(express.static(path.join(__dirname, 'public')));
 
     run(['--write']);
     const out = readFileSync(join(dir, 'app.js'), 'utf8');
-    expect(out).toContain("builtInMiddleware.staticFiles({ root: path.join(__dirname, 'public') })");
+    expect(out).toContain("middleware.staticFiles({ root: path.join(__dirname, 'public') })");
+  });
+
+  it('warns when the file already binds a local `middleware`', () => {
+    const input = `const express = require('express');
+const middleware = require('./lib/middleware');
+const app = express();
+app.use(express.static('./public'));
+`;
+    writeFileSync(join(dir, 'app.js'), input);
+
+    const stdout = run(['--write']);
+    expect(stdout).toContain('already binds a local');
+  });
+
+  it('does not warn about `middleware` when the file has no local binding', () => {
+    const input = `const express = require('express');
+const app = express();
+app.use(express.static('./public'));
+`;
+    writeFileSync(join(dir, 'app.js'), input);
+
+    const stdout = run(['--write']);
+    expect(stdout).not.toContain('already binds a local');
   });
 
   it('dry-run does not modify files', () => {
