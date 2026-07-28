@@ -1,27 +1,42 @@
 #!/usr/bin/env node
 // Express → MoroJS migration script.
 //
-// Rewrites the small set of syntactic differences between Express and MoroJS:
-//   express()                → createApp()
-//   express.Router()         → createRouter()
-//   express.json()           → json()
-//   express.urlencoded()     → urlencoded()
-//   express.static(path)     → staticFiles(path)
-//   require('express')       → import from '@morojs/moro'
-//   import ... from 'express' → import ... from '@morojs/moro'
+// Verified against @morojs/moro 1.8.3.
+//
+// Rewrites:
+//   require('express') / import from 'express'  → named imports from '@morojs/moro'
+//   express()                                   → await createApp()      (createApp is async)
+//   express.Router()                            → createRouter()
+//   express.json(...)                           → json(...)
+//   express.urlencoded(...)                     → urlencoded(...)
+//   express.static(dir)                         → builtInMiddleware.staticFiles({ root: dir })
+//   type Request / Response                     → HttpRequest / HttpResponse (aliased)
+//
+// The import statement is rebuilt to bind exactly the names the rewritten file
+// uses. This matters: `@morojs/moro` has NO default export, so leaving
+// `import express from '@morojs/moro'` in place is a hard ESM error, and a bare
+// `createApp()` with no import is a ReferenceError.
 //
 // Usage:
-//   node scripts/migrate-express.mjs <dir>              # dry-run (prints diff, no writes)
-//   node scripts/migrate-express.mjs <dir> --write      # apply changes in place
-//   node scripts/migrate-express.mjs <dir> --ext=ts,js  # limit file extensions (default: ts,tsx,js,mjs,cjs)
+//   node express/scripts/migrate-express.mjs <dir>              # dry-run (prints diff, no writes)
+//   node express/scripts/migrate-express.mjs <dir> --write      # apply changes in place
+//   node express/scripts/migrate-express.mjs <dir> --ext=ts,js  # limit extensions (default: ts,tsx,js,mjs,cjs)
 //
-// Limitations (documented, not fixed):
-//   - Does not rewrite runtime middleware logic beyond the name swaps above.
-//   - Does not convert app.listen() callback style — already compatible.
-//   - Does not rewrite `next(err)` or 4-arg error middleware — already compatible.
-//   - Aliased named imports like `import { Router as R } from 'express'` are swapped
-//     to the @morojs/moro import source, but subsequent uses of `R` are left alone
-//     (the name is already bound, no rewrite needed).
+// Things the codemod deliberately does NOT rewrite — it reports them instead,
+// because MoroJS 1.8.3 has no mechanical equivalent:
+//   - app.use('/prefix', middlewareFn)  — MoroJS only honours a path prefix when
+//     arg 2 is a createRouter() instance. Anything else is a SILENT no-op.
+//   - express.static() mounted at a prefix — staticFiles has no `prefix` option,
+//     so it can only serve from the URL root.
+//   - express.static(dir, { maxAge }) — Express maxAge is milliseconds, MoroJS
+//     writes it straight into `Cache-Control: max-age=` (seconds).
+//   - app.set() / app.locals / app.engine() / res.render() — no MoroJS equivalent.
+//   - Wildcard route paths ('/files/*') — MoroJS's path matcher does not compile
+//     `*` to a wildcard; the route will not match what you expect.
+//   - Top-level `await createApp()` in a CommonJS file — top-level await is
+//     ESM-only. Wrap in an async IIFE or convert the file to ESM.
+//
+// app.listen() callback style and 4-arg error middleware are already compatible.
 
 import { readFileSync, writeFileSync, readdirSync, statSync } from 'fs';
 import { join, extname, relative } from 'path';
@@ -47,39 +62,130 @@ const C = {
   cyan: '\x1b[36m',
 };
 
-// Stats
 const stats = {
   scanned: 0,
   changed: 0,
   rewrites: {
-    requireCall: 0,
-    importDefault: 0,
-    importNamed: 0,
+    importRebuilt: 0,
     appCall: 0,
     router: 0,
     json: 0,
     urlencoded: 0,
-    static: 0,
+    staticFiles: 0,
+    typeAlias: 0,
   },
 };
 
+/** Files → warnings, collected across the whole run and printed at the end. */
+const warnings = [];
+const warn = (file, line, message) => warnings.push({ file, line, message });
+
+/** 1-indexed line number for a character offset. */
+function lineAt(source, index) {
+  let line = 1;
+  for (let i = 0; i < index && i < source.length; i++) {
+    if (source.charCodeAt(i) === 10) line++;
+  }
+  return line;
+}
+
 /**
- * Detect the local name used for the Express default import/require.
- * Supports:
- *   const express = require('express');
- *   const e = require('express');
- *   import express from 'express';
- *   import e from 'express';
- * Returns an array of binding names (usually 0 or 1).
+ * Brace depth at `index`, ignoring braces inside strings/comments.
+ * Used to decide whether a call sits at module top level (depth 0), where
+ * `await` is only legal in ESM.
  */
+function braceDepthAt(source, index) {
+  let depth = 0;
+  let i = 0;
+  while (i < index) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < index && source[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < index && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      i++;
+      while (i < index && source[i] !== quote) {
+        if (source[i] === '\\') i++;
+        i++;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') depth--;
+    i++;
+  }
+  return depth;
+}
+
+/**
+ * Given the index of an opening paren, return { args: string[], end: number }
+ * where `end` is the index of the matching close paren. Splits on top-level
+ * commas only, so `staticFiles(path.join(a, b))` stays one argument.
+ */
+function readCallArgs(source, openParenIndex) {
+  let depth = 0;
+  let i = openParenIndex;
+  const parts = [];
+  let current = '';
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      let literal = ch;
+      i++;
+      while (i < source.length && source[i] !== quote) {
+        if (source[i] === '\\') {
+          literal += source[i];
+          i++;
+        }
+        literal += source[i];
+        i++;
+      }
+      literal += quote;
+      current += literal;
+      i++;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+      if (depth === 1 && ch === '(') {
+        i++;
+        continue; // don't emit the outermost paren
+      }
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      depth--;
+      if (depth === 0 && ch === ')') {
+        if (current.trim()) parts.push(current.trim());
+        return { args: parts, end: i };
+      }
+    } else if (ch === ',' && depth === 1) {
+      parts.push(current.trim());
+      current = '';
+      i++;
+      continue;
+    }
+    current += ch;
+    i++;
+  }
+  return { args: parts, end: -1 };
+}
+
+/** Local names bound to the Express default import/require. */
 function detectDefaultBindings(source) {
   const names = new Set();
   const patterns = [
-    /\bconst\s+(\w+)\s*=\s*require\(['"]express['"]\)/g,
-    /\blet\s+(\w+)\s*=\s*require\(['"]express['"]\)/g,
-    /\bvar\s+(\w+)\s*=\s*require\(['"]express['"]\)/g,
-    /\bimport\s+(\w+)\s+from\s+['"]express['"]/g,
-    /\bimport\s+(\w+)\s*,\s*\{[^}]*\}\s+from\s+['"]express['"]/g,
+    /\b(?:const|let|var)\s+(\w+)\s*=\s*require\(\s*['"]express['"]\s*\)/g,
+    /\bimport\s+(\w+)\s*(?:,\s*\{[^}]*\})?\s+from\s+['"]express['"]/g,
   ];
   for (const pat of patterns) {
     let m;
@@ -88,89 +194,329 @@ function detectDefaultBindings(source) {
   return [...names];
 }
 
+/** Named bindings pulled out of express, e.g. `{ Router, json }` or `{ Router as R }`. */
+function detectNamedBindings(source) {
+  const specs = [];
+  const patterns = [
+    /\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\(\s*['"]express['"]\s*\)/g,
+    /\bimport\s+(?:type\s+)?(?:\w+\s*,\s*)?\{([^}]*)\}\s+from\s+['"]express['"]/g,
+  ];
+  for (const pat of patterns) {
+    let m;
+    while ((m = pat.exec(source))) {
+      for (const raw of m[1].split(',')) {
+        const spec = raw.trim();
+        if (spec) specs.push(spec);
+      }
+    }
+  }
+  return specs;
+}
+
+// Express type names → MoroJS equivalents. Aliased on import so the body's
+// annotations keep working untouched.
+const TYPE_MAP = { Request: 'HttpRequest', Response: 'HttpResponse' };
+// Express value names that MoroJS exports under the same name — pass through.
+const PASSTHROUGH_NAMED = new Set(['Router', 'json', 'urlencoded']);
+
 /**
- * Rewrite a single source string. Returns { output, changes: Record<rewrite, count> }.
+ * Rewrite one source file.
+ * Returns { output, changes, fileWarnings }.
  */
-function rewrite(source) {
+function rewriteSource(source, relPath) {
   let out = source;
   const changes = {};
+  const fileWarnings = [];
   const bump = (key, n = 1) => {
     changes[key] = (changes[key] || 0) + n;
     stats.rewrites[key] += n;
   };
+  const localWarn = (index, message) =>
+    fileWarnings.push({ line: lineAt(source, index), message });
 
+  const isCjs = /require\(\s*['"]express['"]\s*\)/.test(source);
   const defaultBindings = detectDefaultBindings(out);
+  const namedSpecs = detectNamedBindings(out);
 
-  // 1. require('express') → require('@morojs/moro')
-  out = out.replace(/require\(\s*['"]express['"]\s*\)/g, () => {
-    bump('requireCall');
-    return `require('${MORO_PKG}')`;
-  });
+  // Names the rewritten file will need from @morojs/moro.
+  const needed = new Set();
+  const neededTypes = new Set();
 
-  // 2. import ... from 'express' → from '@morojs/moro'
-  //    (both default and named-imports go through the same source swap)
-  out = out.replace(
-    /(import\s+[\s\S]+?from\s+)['"]express['"]/g,
-    (_m, prefix) => {
-      // Classify for stats
-      if (/\bimport\s+\w+\s+from/.test(prefix)) bump('importDefault');
-      else bump('importNamed');
-      return `${prefix}'${MORO_PKG}'`;
-    }
-  );
-
-  // 3. For each default binding, rewrite method calls.
-  //    `<binding>()` → `createApp()`
-  //    `<binding>.Router()` → `createRouter()`
-  //    `<binding>.json(...)` → `json(...)`
-  //    `<binding>.urlencoded(...)` → `urlencoded(...)`
-  //    `<binding>.static(...)` → `staticFiles(...)`
+  // ── Pass 1: rewrite `<binding>.member(...)` and `<binding>()` call sites ──
   for (const b of defaultBindings) {
     const esc = b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+    // <binding>.static(dir[, opts]) → builtInMiddleware.staticFiles({ root: dir })
+    const staticRe = new RegExp(`\\b${esc}\\s*\\.\\s*static\\s*\\(`, 'g');
+    let m;
+    while ((m = staticRe.exec(out))) {
+      const openParen = m.index + m[0].length - 1;
+      const { args: callArgs, end } = readCallArgs(out, openParen);
+      if (end === -1) break;
+      const root = callArgs[0] ?? "'.'";
+      const replacement = `builtInMiddleware.staticFiles({ root: ${root} })`;
+      if (callArgs.length > 1) {
+        localWarn(
+          m.index,
+          `express.static() options are not translated. Express maxAge is in MILLISECONDS; ` +
+            `MoroJS writes it straight into Cache-Control: max-age= (SECONDS). Port ${callArgs[1]} by hand.`
+        );
+      }
+      out = out.slice(0, m.index) + replacement + out.slice(end + 1);
+      staticRe.lastIndex = m.index + replacement.length;
+      needed.add('builtInMiddleware');
+      bump('staticFiles');
+    }
 
     // <binding>.Router()
     const routerRe = new RegExp(`\\b${esc}\\s*\\.\\s*Router\\s*\\(\\s*\\)`, 'g');
     out = out.replace(routerRe, () => {
       bump('router');
+      needed.add('createRouter');
       return 'createRouter()';
     });
 
-    // <binding>.json(...)   — keep arg list
-    const jsonRe = new RegExp(`\\b${esc}\\s*\\.\\s*json\\s*\\(`, 'g');
-    out = out.replace(jsonRe, () => {
-      bump('json');
-      return 'json(';
-    });
+    // <binding>.json( / <binding>.urlencoded(
+    for (const name of ['json', 'urlencoded']) {
+      const re = new RegExp(`\\b${esc}\\s*\\.\\s*${name}\\s*\\(`, 'g');
+      out = out.replace(re, () => {
+        bump(name);
+        needed.add(name);
+        return `${name}(`;
+      });
+    }
 
-    // <binding>.urlencoded(...)
-    const urlRe = new RegExp(`\\b${esc}\\s*\\.\\s*urlencoded\\s*\\(`, 'g');
-    out = out.replace(urlRe, () => {
-      bump('urlencoded');
-      return 'urlencoded(';
-    });
-
-    // <binding>.static(...)  → staticFiles(...)
-    const staticRe = new RegExp(`\\b${esc}\\s*\\.\\s*static\\s*\\(`, 'g');
-    out = out.replace(staticRe, () => {
-      bump('static');
-      return 'staticFiles(';
-    });
-
-    // <binding>()  → createApp()   — must run AFTER the dotted forms above
-    //                               and must not match a preceding dot (property access)
-    const appRe = new RegExp(`(?<![\\w.])${esc}\\s*\\(\\s*\\)`, 'g');
-    out = out.replace(appRe, () => {
+    // <binding>()  → await createApp()
+    // Runs AFTER the dotted forms. Must not match a property access, and must
+    // not double-await an already-awaited call.
+    const appRe = new RegExp(`(?<![\\w.])(?<!await\\s)${esc}\\s*\\(\\s*\\)`, 'g');
+    out = out.replace(appRe, (match, offset) => {
       bump('appCall');
-      return 'createApp()';
+      needed.add('createApp');
+      if (isCjs && braceDepthAt(out, offset) === 0) {
+        fileWarnings.push({
+          line: lineAt(out, offset),
+          message:
+            'createApp() is async and this call is at CommonJS top level, where `await` is illegal. ' +
+            'Wrap the module body in an async IIFE or convert the file to ESM.',
+        });
+      }
+      return 'await createApp()';
     });
   }
 
-  return { output: out, changes };
+  // Bare named usages (`Router()` from `import { Router } from 'express'`) already
+  // resolve — MoroJS exports Router/json/urlencoded under the same names.
+  for (const spec of namedSpecs) {
+    const [orig] = spec.split(/\s+as\s+/).map(s => s.trim());
+    if (TYPE_MAP[orig]) {
+      neededTypes.add(spec);
+      bump('typeAlias');
+    } else if (PASSTHROUGH_NAMED.has(orig)) {
+      needed.add(spec);
+    } else if (orig === 'static') {
+      needed.add('builtInMiddleware');
+      localWarn(
+        source.indexOf(spec),
+        `\`static\` imported as a named export has no MoroJS equivalent. ` +
+          `Use builtInMiddleware.staticFiles({ root }) instead.`
+      );
+    } else if (orig !== 'NextFunction') {
+      // NextFunction gets a more specific message from reportUnsupported().
+      localWarn(
+        source.indexOf(spec),
+        `\`${orig}\` is not exported by ${MORO_PKG}. Remove the import and port it by hand.`
+      );
+    }
+  }
+
+  // ── Pass 2: rebuild the import/require statements ──
+  const valueList = [...needed].sort().join(', ');
+  const typeList = [...neededTypes]
+    .map(spec => {
+      const [orig, alias] = spec.split(/\s+as\s+/).map(s => s.trim());
+      const mapped = TYPE_MAP[orig];
+      return `${mapped} as ${alias || orig}`;
+    })
+    .sort()
+    .join(', ');
+
+  // Each binding list is emitted exactly once, no matter how many express
+  // import statements the file had — otherwise a file with both
+  // `const express = require(...)` and `const { Router } = require(...)` ends up
+  // with duplicate declarations.
+  let valuesEmitted = false;
+  let typesEmitted = false;
+  let importReplaced = false;
+
+  const takeValues = () => {
+    if (!valueList || valuesEmitted) return null;
+    valuesEmitted = true;
+    return valueList;
+  };
+  const takeTypes = () => {
+    if (!typeList || typesEmitted) return null;
+    typesEmitted = true;
+    return typeList;
+  };
+
+  // `const express = require('express')` / `const { X } = require('express')`
+  out = out.replace(
+    /\b(?:const|let|var)\s+(?:\w+|\{[^}]*\})\s*=\s*require\(\s*['"]express['"]\s*\)\s*;?/g,
+    () => {
+      bump('importRebuilt');
+      importReplaced = true;
+      const values = takeValues();
+      return values ? `const { ${values} } = require('${MORO_PKG}');` : '';
+    }
+  );
+
+  // `import type { Request } from 'express'`
+  out = out.replace(/\bimport\s+type\s+\{[^}]*\}\s+from\s+['"]express['"]\s*;?/g, () => {
+    bump('importRebuilt');
+    importReplaced = true;
+    const types = takeTypes();
+    return types ? `import type { ${types} } from '${MORO_PKG}';` : '';
+  });
+
+  // `import express, { Router } from 'express'` / `import { Router } from 'express'`
+  // The default binding is dropped — @morojs/moro has no default export.
+  out = out.replace(
+    /\bimport\s+(?:\w+\s*,\s*)?(?:\{[^}]*\}|\w+)\s+from\s+['"]express['"]\s*;?/g,
+    () => {
+      bump('importRebuilt');
+      importReplaced = true;
+      const lines = [];
+      const values = takeValues();
+      const types = takeTypes();
+      if (values) lines.push(`import { ${values} } from '${MORO_PKG}';`);
+      if (types) lines.push(`import type { ${types} } from '${MORO_PKG}';`);
+      return lines.join('\n');
+    }
+  );
+
+  // Bare `require('express')` with no binding, or any straggler.
+  out = out.replace(/require\(\s*['"]express['"]\s*\)/g, () => {
+    bump('importRebuilt');
+    return `require('${MORO_PKG}')`;
+  });
+  out = out.replace(/(from\s+)['"]express['"]/g, (_m, prefix) => {
+    bump('importRebuilt');
+    return `${prefix}'${MORO_PKG}'`;
+  });
+
+  // Needed a name but never found an import to rebuild — surface it loudly.
+  if (valueList && !importReplaced) {
+    fileWarnings.push({
+      line: 1,
+      message: `Could not locate the express import to rebuild. Add manually: { ${valueList} } from '${MORO_PKG}'.`,
+    });
+  }
+
+  // ── Pass 3: report constructs with no mechanical equivalent ──
+  reportUnsupported(out, fileWarnings);
+
+  // Dedupe (the named-import scan and the source scan can both flag a name),
+  // then order by line so the report reads top-to-bottom.
+  const seen = new Set();
+  const ordered = fileWarnings
+    .filter(w => {
+      const key = `${w.line}|${w.message}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .sort((a, b) => a.line - b.line);
+
+  for (const w of ordered) warn(relPath, w.line, w.message);
+  return { output: out, changes, fileWarnings: ordered };
 }
 
 /**
- * Minimal unified-ish diff renderer — prints changed lines with context.
+ * Scan the REWRITTEN source for Express patterns that MoroJS silently drops or
+ * does not implement. These are reported, never rewritten.
  */
+function reportUnsupported(out, fileWarnings) {
+  const push = (index, message) => fileWarnings.push({ line: lineAt(out, index), message });
+
+  // Locals we know are routers, so `app.use('/api', router)` isn't flagged.
+  const knownRouters = new Set();
+  let rm;
+  // `Router` is MoroJS's exported alias for createRouter, so both spellings count.
+  const routerAssignRe =
+    /\b(?:const|let|var)\s+(\w+)\s*(?::[^=]+)?=\s*(?:createRouter|Router)\s*\(\s*\)/g;
+  while ((rm = routerAssignRe.exec(out))) knownRouters.add(rm[1]);
+
+  // app.use('/prefix', <not a router>) — MoroJS only honours the prefix when
+  // arg 2 is a createRouter() instance; everything else is a silent no-op.
+  const useRe = /\.use\(\s*(['"][^'"]*['"])\s*,\s*/g;
+  let m;
+  while ((m = useRe.exec(out))) {
+    const rest = out.slice(m.index + m[0].length, m.index + m[0].length + 60);
+    const identMatch = /^(\w+)\s*\)/.exec(rest);
+    if (identMatch && knownRouters.has(identMatch[1])) continue; // known router — supported
+    if (/^builtInMiddleware\s*\.\s*staticFiles/.test(rest)) {
+      push(
+        m.index,
+        `app.use(${m[1]}, staticFiles(...)) is a SILENT NO-OP in MoroJS — a path prefix is only ` +
+          `honoured for createRouter() instances, and staticFiles has no prefix option. ` +
+          `Serve from the URL root instead: app.use(builtInMiddleware.staticFiles({ root: ... })).`
+      );
+    } else if (/^(function\b|async\b|\(|json\s*\(|urlencoded\s*\()/.test(rest)) {
+      push(
+        m.index,
+        `app.use(${m[1]}, <middleware>) is a SILENT NO-OP in MoroJS — a path prefix is only ` +
+          `honoured when arg 2 is a createRouter() instance. Mount it on a router, or make the ` +
+          `middleware check req.path itself.`
+      );
+    } else {
+      push(
+        m.index,
+        `Verify app.use(${m[1]}, ...) — MoroJS only honours the prefix for createRouter() ` +
+          `instances. If arg 2 is a plain middleware function it is silently ignored.`
+      );
+    }
+  }
+
+  // Wildcard route paths — the path matcher never compiles `*` to a wildcard.
+  const wildcardRe = /\.(get|post|put|patch|delete|head|options|all)\(\s*['"]([^'"]*\*[^'"]*)['"]/g;
+  while ((m = wildcardRe.exec(out))) {
+    push(
+      m.index,
+      `Route path '${m[2]}' uses a wildcard. MoroJS's path matcher does not compile \`*\` to a ` +
+        `wildcard — it survives into the regex as a quantifier, so this will not match what you expect.`
+    );
+  }
+
+  // Express app/response APIs with no MoroJS equivalent.
+  const noEquivalent = [
+    [/\bapp\s*\.\s*set\s*\(/g, 'app.set() has no MoroJS equivalent — use createApp(options) or moro.config.js.'],
+    [/\bapp\s*\.\s*locals\b/g, 'app.locals has no MoroJS equivalent — use app.decorate() or res.locals.'],
+    [
+      /\bapp\s*\.\s*engine\s*\(/g,
+      'app.engine() has no MoroJS equivalent — third-party view engines cannot be registered.',
+    ],
+    [
+      /\bres\s*\.\s*render\s*\(/g,
+      'res.render() only exists once builtInMiddleware.template({ ... }) is installed, and MoroJS ' +
+        'ships its own minimal template syntax — it does not run Pug/EJS/Handlebars.',
+    ],
+  ];
+  for (const [re, message] of noEquivalent) {
+    while ((m = re.exec(out))) push(m.index, message);
+  }
+
+  // NextFunction has no MoroJS export.
+  if (/\bNextFunction\b/.test(out)) {
+    push(
+      out.indexOf('NextFunction'),
+      `NextFunction is not exported by ${MORO_PKG}. MoroJS types \`next\` as \`() => void\` ` +
+        `(see the Middleware type) — declare it locally or import Middleware instead.`
+    );
+  }
+}
+
+/** Minimal diff renderer — prints changed lines. */
 function printDiff(filePath, before, after) {
   const beforeLines = before.split('\n');
   const afterLines = after.split('\n');
@@ -186,9 +532,6 @@ function printDiff(filePath, before, after) {
   }
 }
 
-/**
- * Walk dir, apply rewrite to matching files, honor --write.
- */
 function walk(dir) {
   let entries;
   try {
@@ -212,11 +555,11 @@ function walk(dir) {
     // Fast skip: file doesn't mention 'express' at all
     if (!src.includes('express')) continue;
 
-    const { output, changes } = rewrite(src);
+    const rel = relative(process.cwd(), full);
+    const { output, changes } = rewriteSource(src, rel);
     if (output === src) continue;
 
     stats.changed++;
-    const rel = relative(process.cwd(), full);
 
     if (write) {
       writeFileSync(full, output);
@@ -243,6 +586,20 @@ console.log(`  files changed:   ${stats.changed}`);
 console.log(`  ${C.dim}rewrites by pattern:${C.reset}`);
 for (const [k, v] of Object.entries(stats.rewrites)) {
   if (v > 0) console.log(`    ${k.padEnd(16)} ${v}`);
+}
+
+if (warnings.length > 0) {
+  console.log(
+    `\n${C.bold}${C.yellow}Needs manual work (${warnings.length})${C.reset}`
+  );
+  let lastFile = null;
+  for (const w of warnings) {
+    if (w.file !== lastFile) {
+      console.log(`\n  ${C.cyan}${w.file}${C.reset}`);
+      lastFile = w.file;
+    }
+    console.log(`    ${C.yellow}${w.line}:${C.reset} ${w.message}`);
+  }
 }
 
 if (!write && stats.changed > 0) {
