@@ -35,6 +35,7 @@ The script skips `node_modules`, `dist`, `build`, `.git`, `.next`, and `coverage
 | `express.json(...)` | `json(...)` |
 | `express.urlencoded(...)` | `urlencoded(...)` |
 | `express.static(dir)` | `middleware.staticFiles({ root: dir })` |
+| `app.use('/p', express.static(dir))` | `app.use(middleware.staticFiles({ root: dir, prefix: '/p' }))` — needs `@morojs/moro` >= 1.8.8 |
 | `Request` / `Response` (types) | `HttpRequest` / `HttpResponse` (aliased on import) |
 
 ### The import statement is rebuilt, not just re-pointed
@@ -65,8 +66,7 @@ These have no mechanical equivalent in MoroJS 1.8.3. The script prints a **“Ne
 
 | Pattern | Why |
 |---------|-----|
-| `app.use('/prefix', middlewareFn)` | MoroJS only honours a path prefix when argument 2 is a `createRouter()` instance. Anything else is a **silent no-op** — no error, no warning, the middleware simply never runs. |
-| `express.static()` mounted at a prefix | `staticFiles` has no `prefix` option, so it can only serve from the URL root. |
+| `app.use('/prefix', middlewareFn)` | MoroJS only honours a path prefix when argument 2 is a `createRouter()` instance. Anything else is a **silent no-op** — no error, no warning, the middleware simply never runs. (`express.static()` at a prefix is the one exception: it *is* rewritten, into `staticFiles`' `prefix` option.) |
 | `express.static(dir, { maxAge })` | Express’s `maxAge` is **milliseconds**; MoroJS writes the value straight into `Cache-Control: max-age=`, which is **seconds**. |
 | Wildcard route paths (`'/files/*'`) | MoroJS’s path matcher never compiles `*` to a wildcard — it survives into the regex as a quantifier, so `/files/*` matches `/files/` but not `/files/a.txt`. |
 | `app.set()` / `app.locals` / `app.engine()` | No equivalent. Use `createApp(options)` or `moro.config.js`, and `app.decorate()` / `res.locals`. |

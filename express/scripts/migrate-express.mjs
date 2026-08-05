@@ -10,6 +10,7 @@
 //   express.json(...)                           → json(...)
 //   express.urlencoded(...)                     → urlencoded(...)
 //   express.static(dir)                         → middleware.staticFiles({ root: dir })
+//   app.use('/p', express.static(dir))          → app.use(middleware.staticFiles({ root: dir, prefix: '/p' }))
 //   type Request / Response                     → HttpRequest / HttpResponse (aliased)
 //
 // The import statement is rebuilt to bind exactly the names the rewritten file
@@ -26,8 +27,8 @@
 // because MoroJS 1.8.3 has no mechanical equivalent:
 //   - app.use('/prefix', middlewareFn)  — MoroJS only honours a path prefix when
 //     arg 2 is a createRouter() instance. Anything else is a SILENT no-op.
-//   - express.static() mounted at a prefix — staticFiles has no `prefix` option,
-//     so it can only serve from the URL root.
+//     (express.static() at a prefix IS rewritten — its mount point moves into
+//     staticFiles' `prefix` option, which needs @morojs/moro >= 1.8.8.)
 //   - express.static(dir, { maxAge }) — Express maxAge is milliseconds, MoroJS
 //     writes it straight into `Cache-Control: max-age=` (seconds).
 //   - app.set() / app.locals / app.engine() / res.render() — no MoroJS equivalent.
@@ -72,6 +73,7 @@ const stats = {
     json: 0,
     urlencoded: 0,
     staticFiles: 0,
+    staticPrefix: 0,
     typeAlias: 0,
   },
 };
@@ -305,6 +307,41 @@ function rewriteSource(source, relPath) {
     });
   }
 
+  // app.use('/prefix', middleware.staticFiles({ root: X }))
+  //   → app.use(middleware.staticFiles({ root: X, prefix: '/prefix' }))
+  // Runs after the static rewrite above, on its output. MoroJS honours a path
+  // passed to use() only for createRouter() instances, so the mount point has to
+  // move into the options object.
+  const useRe = /\.use\s*\(/g;
+  let um;
+  while ((um = useRe.exec(out))) {
+    const openParen = um.index + um[0].length - 1;
+    const { args: useArgs, end } = readCallArgs(out, openParen);
+    if (end === -1) break;
+    if (useArgs.length !== 2) continue;
+
+    const prefixArg = useArgs[0];
+    if (!/^(['"])[^'"]*\1$/.test(prefixArg)) continue;
+
+    const staticCall = /^middleware\s*\.\s*staticFiles\s*\(\s*\{([\s\S]*)\}\s*\)$/.exec(useArgs[1]);
+    if (!staticCall) continue;
+
+    const options = staticCall[1].trim().replace(/,$/, '');
+    if (/\bprefix\s*:/.test(options)) {
+      localWarn(
+        um.index,
+        `app.use(${prefixArg}, staticFiles({ prefix: ... })) sets the mount point twice — ` +
+          `the path argument is ignored, only the prefix option applies.`
+      );
+      continue;
+    }
+
+    const replacement = `.use(middleware.staticFiles({ ${options}, prefix: ${prefixArg} }))`;
+    out = out.slice(0, um.index) + replacement + out.slice(end + 1);
+    useRe.lastIndex = um.index + replacement.length;
+    bump('staticPrefix');
+  }
+
   // Bare named usages (`Router()` from `import { Router } from 'express'`) already
   // resolve — MoroJS exports Router/json/urlencoded under the same names.
   for (const spec of namedSpecs) {
@@ -480,8 +517,8 @@ function reportUnsupported(out, fileWarnings) {
       push(
         m.index,
         `app.use(${m[1]}, staticFiles(...)) is a SILENT NO-OP in MoroJS — a path prefix is only ` +
-          `honoured for createRouter() instances, and staticFiles has no prefix option. ` +
-          `Serve from the URL root instead: app.use(middleware.staticFiles({ root: ... })).`
+          `honoured for createRouter() instances. Move the mount point into the options: ` +
+          `app.use(middleware.staticFiles({ root: ..., prefix: ${m[1]} })).`
       );
     } else if (/^(function\b|async\b|\(|json\s*\(|urlencoded\s*\()/.test(rest)) {
       push(

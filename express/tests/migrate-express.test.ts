@@ -114,13 +114,46 @@ export const h = (req: Request, res: Response) => res.json({});
   it('warns that app.use(prefix, middleware) is a silent no-op', () => {
     const input = `const express = require('express');
 const app = express();
-app.use('/public', express.static('./public'));
+app.use('/admin', function (req, res, next) { next(); });
 `;
     writeFileSync(join(dir, 'app.js'), input);
 
     const stdout = run(['--write']);
     expect(stdout).toContain('Needs manual work');
     expect(stdout).toContain('SILENT NO-OP');
+  });
+
+  it('moves a prefixed express.static() mount into the prefix option', () => {
+    const input = `const express = require('express');
+const app = express();
+app.use('/public', express.static('./public'));
+app.use(express.static('./assets'));
+`;
+    writeFileSync(join(dir, 'app.js'), input);
+
+    const stdout = run(['--write']);
+    const out = readFileSync(join(dir, 'app.js'), 'utf8');
+
+    expect(out).toContain(
+      "app.use(middleware.staticFiles({ root: './public', prefix: '/public' }));"
+    );
+    // An unprefixed mount stays as it was
+    expect(out).toContain("app.use(middleware.staticFiles({ root: './assets' }));");
+    expect(stdout).not.toContain('SILENT NO-OP');
+  });
+
+  it('warns when a prefixed mount also sets the prefix option', () => {
+    const input = `import express from 'express';
+const app = express();
+app.use('/public', middleware.staticFiles({ root: './public', prefix: '/cdn' }));
+`;
+    writeFileSync(join(dir, 'app.js'), input);
+
+    const stdout = run(['--write']);
+    const out = readFileSync(join(dir, 'app.js'), 'utf8');
+
+    expect(stdout).toContain('sets the mount point twice');
+    expect(out).toContain("app.use('/public', middleware.staticFiles({ root: './public', prefix: '/cdn' }));");
   });
 
   it('does not warn for app.use(prefix, router) — that form is supported', () => {
